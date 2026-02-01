@@ -1,11 +1,12 @@
 import { useState, useEffect } from "react";
 import { useParams, Link } from "react-router-dom";
-import { ArrowLeft, Heart, MessageCircle } from "lucide-react";
+import { ArrowLeft, Heart, MessageCircle, Send, LogIn } from "lucide-react";
 import { Button } from "../components/ui/Button";
 import { Card, CardHeader, CardTitle, CardContent, CardFooter } from "../components/ui/Card";
 import { CommentTree } from "../components/comments/CommentTree";
 import { Leaderboard } from "../components/leaderboard/Leaderboard";
-import { fetchPost, likePost, unlikePost } from "../services/api";
+import { fetchPost, likePost, unlikePost, createComment } from "../services/api";
+import { useAuth } from "../context/AuthContext";
 import { cn } from "../lib/utils";
 
 export function PostDetailPage() {
@@ -16,6 +17,10 @@ export function PostDetailPage() {
   const [isLiked, setIsLiked] = useState(false);
   const [likeCount, setLikeCount] = useState(0);
   const [isLiking, setIsLiking] = useState(false);
+  const [newComment, setNewComment] = useState("");
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  
+  const { isAuthenticated } = useAuth();
 
   const loadPost = async () => {
     try {
@@ -36,7 +41,7 @@ export function PostDetailPage() {
   }, [id]);
 
   const handleLike = async () => {
-    if (isLiking) return;
+    if (isLiking || !isAuthenticated) return;
     
     setIsLiking(true);
     
@@ -141,9 +146,72 @@ export function PostDetailPage() {
           {/* Comments section */}
           <div>
             <h2 className="text-lg font-semibold text-gray-900 dark:text-white mb-4">
-              Comments
+              Comments ({post.comment_count})
             </h2>
-            <CommentTree comments={post.comments} />
+            
+            {/* Top-level comment form */}
+            {isAuthenticated ? (
+              <form 
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!newComment.trim() || isSubmitting) return;
+                  
+                  setIsSubmitting(true);
+                  try {
+                    const comment = await createComment(id, newComment.trim(), null);
+                    // Reload post to get updated comments
+                    await loadPost();
+                    setNewComment("");
+                  } catch (err) {
+                    console.error("Failed to create comment:", err);
+                    alert("Failed to post comment. Please try again.");
+                  } finally {
+                    setIsSubmitting(false);
+                  }
+                }}
+                className="mb-6"
+              >
+                <div className="flex gap-2">
+                  <textarea
+                    value={newComment}
+                    onChange={(e) => setNewComment(e.target.value)}
+                    placeholder="Write a comment..."
+                    rows={3}
+                    className="flex-1 px-3 py-2 border border-gray-200 dark:border-gray-700 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent resize-none"
+                  />
+                </div>
+                <div className="flex justify-end mt-2">
+                  <Button
+                    type="submit"
+                    disabled={!newComment.trim() || isSubmitting}
+                    className="gap-1.5"
+                  >
+                    <Send className="h-4 w-4" />
+                    {isSubmitting ? "Posting..." : "Post Comment"}
+                  </Button>
+                </div>
+              </form>
+            ) : (
+              <Link
+                to="/login"
+                className="flex items-center justify-center gap-2 mb-6 p-4 bg-gray-100 dark:bg-gray-800 rounded-lg text-gray-600 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-gray-700 transition-colors"
+              >
+                <LogIn className="h-5 w-5" />
+                <span>Login to comment</span>
+              </Link>
+            )}
+            
+            {post.comments && post.comments.length > 0 ? (
+              <CommentTree 
+                comments={post.comments} 
+                postId={id}
+                onCommentAdded={loadPost}
+              />
+            ) : (
+              <p className="text-gray-500 dark:text-gray-400 text-center py-8">
+                No comments yet. Be the first to comment!
+              </p>
+            )}
           </div>
         </div>
         

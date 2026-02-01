@@ -7,7 +7,9 @@ Design Principles:
 - Nested serializers for related data
 """
 
+from django.contrib.auth.password_validation import validate_password
 from rest_framework import serializers
+from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from .models import User, Post, Comment
 
 
@@ -17,6 +19,64 @@ class UserSerializer(serializers.ModelSerializer):
     class Meta:
         model = User
         fields = ["id", "username"]
+
+
+class UserDetailSerializer(serializers.ModelSerializer):
+    """Full user details for profile/auth responses."""
+    
+    class Meta:
+        model = User
+        fields = ["id", "username", "email", "date_joined"]
+        read_only_fields = ["id", "date_joined"]
+
+
+class RegisterSerializer(serializers.ModelSerializer):
+    """Serializer for user registration."""
+    password = serializers.CharField(
+        write_only=True, 
+        required=True, 
+        validators=[validate_password],
+        style={"input_type": "password"}
+    )
+    password_confirm = serializers.CharField(
+        write_only=True, 
+        required=True,
+        style={"input_type": "password"}
+    )
+    
+    class Meta:
+        model = User
+        fields = ["username", "email", "password", "password_confirm"]
+    
+    def validate(self, attrs):
+        if attrs["password"] != attrs["password_confirm"]:
+            raise serializers.ValidationError({"password_confirm": "Passwords don't match"})
+        return attrs
+    
+    def create(self, validated_data):
+        validated_data.pop("password_confirm")
+        user = User.objects.create_user(
+            username=validated_data["username"],
+            email=validated_data.get("email", ""),
+            password=validated_data["password"]
+        )
+        return user
+
+
+class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
+    """Custom JWT token serializer that includes user data in response."""
+    
+    def validate(self, attrs):
+        data = super().validate(attrs)
+        
+        # Add user info to response
+        data["user"] = {
+            "id": self.user.id,
+            "username": self.user.username,
+            "email": self.user.email,
+        }
+        
+        return data
 
 
 class PostListSerializer(serializers.ModelSerializer):
@@ -45,6 +105,14 @@ class PostListSerializer(serializers.ModelSerializer):
         ]
 
 
+class PostCreateSerializer(serializers.ModelSerializer):
+    """Serializer for creating a new post."""
+    
+    class Meta:
+        model = Post
+        fields = ["title", "content"]
+
+
 class CommentSerializer(serializers.ModelSerializer):
     """
     Flat serializer for individual comments.
@@ -65,6 +133,27 @@ class CommentSerializer(serializers.ModelSerializer):
             "like_count",
             "created_at",
         ]
+
+
+class CommentCreateSerializer(serializers.ModelSerializer):
+    """Serializer for creating a new comment."""
+    parent_id = serializers.IntegerField(required=False, allow_null=True)
+    
+    class Meta:
+        model = Comment
+        fields = ["content", "parent_id"]
+    
+    def validate_parent_id(self, value):
+        """Ensure parent comment exists and belongs to the same post."""
+        if value is not None:
+            post = self.context.get("post")
+            try:
+                parent = Comment.objects.get(pk=value)
+                if parent.post_id != post.id:
+                    raise serializers.ValidationError("Parent comment must belong to the same post")
+            except Comment.DoesNotExist:
+                raise serializers.ValidationError("Parent comment does not exist")
+        return value
 
 
 class PostDetailSerializer(serializers.ModelSerializer):

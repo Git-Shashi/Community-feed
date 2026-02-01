@@ -1,5 +1,5 @@
-import { useState, useEffect } from "react";
-import { Trophy } from "lucide-react";
+import { useState, useEffect, useCallback } from "react";
+import { Trophy, RefreshCw } from "lucide-react";
 import { Card, CardHeader, CardTitle, CardContent } from "../ui/Card";
 import { fetchLeaderboard } from "../../services/api";
 
@@ -8,12 +8,14 @@ import { fetchLeaderboard } from "../../services/api";
  * 
  * Polls the API periodically to keep data fresh.
  */
-export function Leaderboard() {
+export function Leaderboard({ refreshTrigger }) {
   const [leaders, setLeaders] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [error, setError] = useState(null);
 
-  const loadLeaderboard = async () => {
+  const loadLeaderboard = useCallback(async (showRefreshing = false) => {
+    if (showRefreshing) setIsRefreshing(true);
     try {
       const data = await fetchLeaderboard();
       setLeaders(data.leaderboard || []);
@@ -23,16 +25,29 @@ export function Leaderboard() {
       console.error("Failed to fetch leaderboard:", err);
     } finally {
       setIsLoading(false);
+      setIsRefreshing(false);
     }
-  };
+  }, []);
 
+  // Initial load and periodic refresh
   useEffect(() => {
     loadLeaderboard();
     
-    // Refresh every 30 seconds
-    const interval = setInterval(loadLeaderboard, 30000);
+    // Refresh every 10 seconds for more real-time updates
+    const interval = setInterval(() => loadLeaderboard(false), 10000);
     return () => clearInterval(interval);
-  }, []);
+  }, [loadLeaderboard]);
+
+  // Refresh when trigger changes (e.g., after a like action)
+  useEffect(() => {
+    if (refreshTrigger) {
+      loadLeaderboard(true);
+    }
+  }, [refreshTrigger, loadLeaderboard]);
+
+  const handleManualRefresh = () => {
+    loadLeaderboard(true);
+  };
 
   const getRankEmoji = (index) => {
     switch (index) {
@@ -46,10 +61,20 @@ export function Leaderboard() {
   return (
     <Card>
       <CardHeader>
-        <CardTitle className="flex items-center gap-2">
-          <Trophy className="h-5 w-5 text-yellow-500" />
-          Top Contributors (24h)
-        </CardTitle>
+        <div className="flex items-center justify-between">
+          <CardTitle className="flex items-center gap-2">
+            <Trophy className="h-5 w-5 text-yellow-500" />
+            Top Contributors (24h)
+          </CardTitle>
+          <button
+            onClick={handleManualRefresh}
+            disabled={isRefreshing}
+            className="p-1 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 transition-colors"
+            title="Refresh leaderboard"
+          >
+            <RefreshCw className={`h-4 w-4 ${isRefreshing ? 'animate-spin' : ''}`} />
+          </button>
+        </div>
       </CardHeader>
       <CardContent>
         {isLoading ? (

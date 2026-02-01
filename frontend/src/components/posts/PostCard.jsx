@@ -5,17 +5,20 @@ import { cn } from "../../lib/utils";
 import { Button } from "../ui/Button";
 import { Card, CardHeader, CardTitle, CardContent, CardFooter } from "../ui/Card";
 import { likePost, unlikePost } from "../../services/api";
+import { useAuth } from "../../context/AuthContext";
 
 export function PostCard({ post, onLikeChange }) {
   const [isLiked, setIsLiked] = useState(false);
   const [likeCount, setLikeCount] = useState(post.like_count);
   const [isLoading, setIsLoading] = useState(false);
+  
+  const { isAuthenticated } = useAuth();
 
   const handleLike = async (e) => {
     e.preventDefault();
     e.stopPropagation();
     
-    if (isLoading) return;
+    if (isLoading || !isAuthenticated) return;
     
     setIsLoading(true);
     
@@ -67,21 +70,28 @@ export function PostCard({ post, onLikeChange }) {
         </CardContent>
       </Link>
       <CardFooter className="gap-4 border-t border-gray-100 dark:border-gray-700 pt-3">
-        <Button
-          variant="ghost"
-          size="sm"
-          onClick={handleLike}
-          disabled={isLoading}
-          className={cn(
-            "gap-1.5",
-            isLiked && "text-red-500 hover:text-red-600"
-          )}
-        >
-          <Heart
-            className={cn("h-4 w-4", isLiked && "fill-current")}
-          />
-          <span>{likeCount}</span>
-        </Button>
+        {isAuthenticated ? (
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={handleLike}
+            disabled={isLoading}
+            className={cn(
+              "gap-1.5",
+              isLiked && "text-red-500 hover:text-red-600"
+            )}
+          >
+            <Heart
+              className={cn("h-4 w-4", isLiked && "fill-current")}
+            />
+            <span>{likeCount}</span>
+          </Button>
+        ) : (
+          <div className="flex items-center gap-1.5 px-3 py-1.5 text-gray-400 text-sm">
+            <Heart className="h-4 w-4" />
+            <span>{likeCount}</span>
+          </div>
+        )}
         <Link to={`/posts/${post.id}`}>
           <Button variant="ghost" size="sm" className="gap-1.5">
             <MessageCircle className="h-4 w-4" />

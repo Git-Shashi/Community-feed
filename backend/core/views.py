@@ -11,17 +11,82 @@ Design Principles:
 from django.db.models import Count
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, status
+from rest_framework.permissions import AllowAny, IsAuthenticated, IsAuthenticatedOrReadOnly
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from rest_framework_simplejwt.views import TokenObtainPairView
 
 from .models import Post, Comment, User
-from .serializers import PostListSerializer, PostDetailSerializer, CommentSerializer
+from .serializers import (
+    PostListSerializer, 
+    PostDetailSerializer, 
+    PostCreateSerializer,
+    CommentSerializer,
+    CommentCreateSerializer,
+    RegisterSerializer,
+    UserDetailSerializer,
+    CustomTokenObtainPairSerializer,
+)
 from .services import build_comment_tree, like_post, unlike_post, like_comment, unlike_comment
 
 
-class PostListView(generics.ListAPIView):
+# ============================================================================
+# AUTH VIEWS
+# ============================================================================
+
+class RegisterView(generics.CreateAPIView):
     """
-    GET /api/posts/
+    POST /api/auth/register/
+    
+    Register a new user account.
+    Returns user data on success.
+    """
+    queryset = User.objects.all()
+    permission_classes = [AllowAny]
+    serializer_class = RegisterSerializer
+    
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        user = serializer.save()
+        
+        return Response({
+            "message": "User registered successfully",
+            "user": UserDetailSerializer(user).data
+        }, status=status.HTTP_201_CREATED)
+
+
+class LoginView(TokenObtainPairView):
+    """
+    POST /api/auth/login/
+    
+    Login with username and password.
+    Returns access token, refresh token, and user data.
+    """
+    permission_classes = [AllowAny]
+    serializer_class = CustomTokenObtainPairSerializer
+
+
+class CurrentUserView(APIView):
+    """
+    GET /api/auth/me/
+    
+    Get the current authenticated user's details.
+    """
+    permission_classes = [IsAuthenticated]
+    
+    def get(self, request):
+        return Response(UserDetailSerializer(request.user).data)
+
+
+# ============================================================================
+# POST VIEWS
+# ============================================================================
+
+class PostListCreateView(generics.ListCreateAPIView):
+    """
+    GET /api/posts/ - List all posts
+    POST /api/posts/ - Create a new post (requires auth)
     
     Returns paginated list of posts with:
     - author (via select_related - single JOIN)
@@ -33,7 +98,12 @@ class PostListView(generics.ListAPIView):
     - annotate(Count('comments')) adds comment count in same query
     - Total: 1 SQL query regardless of result count
     """
-    serializer_class = PostListSerializer
+    permission_classes = [IsAuthenticatedOrReadOnly]
+    
+    def get_serializer_class(self):
+        if self.request.method == "POST":
+            return PostCreateSerializer
+        return PostListSerializer
     
     def get_queryset(self):
         return (
@@ -41,6 +111,25 @@ class PostListView(generics.ListAPIView):
             .select_related("author")
             .annotate(comment_count=Count("comments"))
             .order_by("-created_at")
+        )
+    
+    def perform_create(self, serializer):
+        # Use authenticated user
+        serializer.save(author=self.request.user)
+    
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        self.perform_create(serializer)
+        
+        # Return the full post data with author info
+        post = Post.objects.select_related("author").annotate(
+            comment_count=Count("comments")
+        ).get(pk=serializer.instance.pk)
+        
+        return Response(
+            PostListSerializer(post).data,
+            status=status.HTTP_201_CREATED
         )
 
 
@@ -61,6 +150,7 @@ class PostDetailView(APIView):
     - We pass tree through serializer context
     - More explicit control over the response
     """
+    permission_classes = [AllowAny]
     
     def get(self, request, pk):
         # Query 1: Get post with author
@@ -94,37 +184,70 @@ class PostDetailView(APIView):
         return Response(serializer.data)
 
 
+class CommentCreateView(APIView):
+    """
+    POST /api/posts/{post_id}/comments/
+    
+    Create a new comment on a post. Supports nested replies via parent_id.
+    Requires authentication.
+    
+    Request body:
+    {
+        "content": "Comment text",
+        "parent_id": null  // or comment ID for replies
+    }
+    """
+    permission_classes = [IsAuthenticated]
+    
+    def post(self, request, post_id):
+        post = get_object_or_404(Post, pk=post_id)
+        
+        serializer = CommentCreateSerializer(
+            data=request.data,
+            context={"post": post}
+        )
+        serializer.is_valid(raise_exception=True)
+        
+        # Get parent if provided
+        parent_id = serializer.validated_data.get("parent_id")
+        parent = None
+        if parent_id:
+            parent = Comment.objects.get(pk=parent_id)
+        
+        # Create the comment with authenticated user
+        comment = Comment.objects.create(
+            post=post,
+            author=request.user,
+            parent=parent,
+            content=serializer.validated_data["content"]
+        )
+        
+        # Return the created comment
+        return Response(
+            CommentSerializer(comment).data,
+            status=status.HTTP_201_CREATED
+        )
+
+
 class PostLikeView(APIView):
     """
     POST /api/posts/{id}/like/
     DELETE /api/posts/{id}/like/
     
-    Like or unlike a post.
+    Like or unlike a post. Requires authentication.
     
     Concurrency Guarantees:
     - UniqueConstraint prevents double-likes at DB level
     - transaction.atomic() ensures all-or-nothing
     - F() expression for counter avoids race conditions
     - Event created for karma tracking
-    
-    Note: For demo purposes, we use a query param ?user_id=X
-    In production, this would use request.user from authentication
     """
+    permission_classes = [IsAuthenticated]
     
     def post(self, request, pk):
         post = get_object_or_404(Post.objects.select_related("author"), pk=pk)
         
-        # Demo: get user from query param (production would use request.user)
-        user_id = request.query_params.get("user_id")
-        if not user_id:
-            return Response(
-                {"error": "user_id query param required"},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
-        user = get_object_or_404(User, pk=user_id)
-        
-        success, already_liked = like_post(user, post)
+        success, already_liked = like_post(request.user, post)
         
         if already_liked:
             return Response(
@@ -143,16 +266,7 @@ class PostLikeView(APIView):
     def delete(self, request, pk):
         post = get_object_or_404(Post, pk=pk)
         
-        user_id = request.query_params.get("user_id")
-        if not user_id:
-            return Response(
-                {"error": "user_id query param required"},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
-        user = get_object_or_404(User, pk=user_id)
-        
-        success = unlike_post(user, post)
+        success = unlike_post(request.user, post)
         
         if not success:
             return Response(
@@ -173,23 +287,15 @@ class CommentLikeView(APIView):
     POST /api/comments/{id}/like/
     DELETE /api/comments/{id}/like/
     
-    Like or unlike a comment.
+    Like or unlike a comment. Requires authentication.
     Same concurrency guarantees as PostLikeView.
     """
+    permission_classes = [IsAuthenticated]
     
     def post(self, request, pk):
         comment = get_object_or_404(Comment.objects.select_related("author"), pk=pk)
         
-        user_id = request.query_params.get("user_id")
-        if not user_id:
-            return Response(
-                {"error": "user_id query param required"},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
-        user = get_object_or_404(User, pk=user_id)
-        
-        success, already_liked = like_comment(user, comment)
+        success, already_liked = like_comment(request.user, comment)
         
         if already_liked:
             return Response(
@@ -207,16 +313,7 @@ class CommentLikeView(APIView):
     def delete(self, request, pk):
         comment = get_object_or_404(Comment, pk=pk)
         
-        user_id = request.query_params.get("user_id")
-        if not user_id:
-            return Response(
-                {"error": "user_id query param required"},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
-        user = get_object_or_404(User, pk=user_id)
-        
-        success = unlike_comment(user, comment)
+        success = unlike_comment(request.user, comment)
         
         if not success:
             return Response(
