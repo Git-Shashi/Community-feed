@@ -7,7 +7,7 @@ Separating this from views keeps views thin and logic testable.
 from django.db import IntegrityError, transaction
 from django.db.models import F
 
-from .models import Post, Comment, PostLike, CommentLike, Event
+from .models import User, Post, Comment, PostLike, CommentLike, Event
 
 
 # Karma values for different actions
@@ -184,3 +184,77 @@ def unlike_comment(user, comment):
             return True
         
         return False
+
+
+def get_leaderboard(limit=5):
+    """
+    Get top users by karma earned in the last 24 hours.
+    
+    The Query Explained (line by line):
+    
+    ```python
+    Event.objects                           # Start with Event table
+        .filter(created_at__gte=cutoff)     # WHERE created_at >= now() - 24h
+        .values("user")                     # GROUP BY user_id
+        .annotate(karma_sum=Sum("karma"))   # SELECT SUM(karma) as karma_sum
+        .order_by("-karma_sum")             # ORDER BY karma_sum DESC
+        [:limit]                            # LIMIT 5
+    ```
+    
+    SQL equivalent:
+    ```sql
+    SELECT user_id, SUM(karma) as karma_sum
+    FROM events
+    WHERE created_at >= NOW() - INTERVAL '24 hours'
+    GROUP BY user_id
+    ORDER BY karma_sum DESC
+    LIMIT 5;
+    ```
+    
+    Why this approach?
+    1. No stored karma on User model - computed dynamically
+    2. Time window is exact (24h rolling, not daily reset)
+    3. Single query with proper indexing (event_time_user_idx)
+    4. Scalable with millions of events (proper indexes)
+    
+    Args:
+        limit: Number of top users to return (default 5)
+        
+    Returns:
+        QuerySet of dicts: [{"user": id, "karma_sum": total, "username": str}, ...]
+    """
+    from datetime import timedelta
+    from django.db.models import Sum
+    from django.utils import timezone
+    
+    # Calculate 24h cutoff
+    cutoff = timezone.now() - timedelta(hours=24)
+    
+    # The aggregation query
+    leaderboard = (
+        Event.objects
+        .filter(created_at__gte=cutoff)        # Last 24 hours only
+        .values("user")                         # Group by user_id
+        .annotate(karma_sum=Sum("karma"))       # Sum karma per user
+        .order_by("-karma_sum")                 # Highest first
+        [:limit]                                # Top N only
+    )
+    
+    # Fetch user details for display
+    # This is 1 additional query, but necessary for usernames
+    user_ids = [entry["user"] for entry in leaderboard]
+    users = {u.id: u for u in User.objects.filter(id__in=user_ids)}
+    
+    # Combine user data with karma
+    result = []
+    for entry in leaderboard:
+        user = users.get(entry["user"])
+        if user:
+            result.append({
+                "user_id": user.id,
+                "username": user.username,
+                "karma": entry["karma_sum"]
+            })
+    
+    return result
+

@@ -230,3 +230,38 @@ class CommentLikeView(APIView):
             "message": "Comment unliked successfully",
             "like_count": comment.like_count
         })
+
+
+class LeaderboardView(APIView):
+    """
+    GET /api/leaderboard/
+    
+    Returns top 5 users by karma earned in the last 24 hours.
+    
+    Query Explanation:
+    1. Filter events from last 24 hours
+    2. Group by user_id
+    3. Sum karma per user
+    4. Order by karma descending
+    5. Take top 5
+    
+    See services.get_leaderboard() for detailed query breakdown.
+    
+    Response:
+    {
+        "leaderboard": [
+            {"user_id": 1, "username": "alice", "karma": 25},
+            {"user_id": 2, "username": "bob", "karma": 18},
+            ...
+        ]
+    }
+    """
+    
+    def get(self, request):
+        from .services import get_leaderboard
+        
+        leaderboard = get_leaderboard(limit=5)
+        
+        return Response({
+            "leaderboard": leaderboard
+        })
