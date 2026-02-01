@@ -4,7 +4,15 @@ Service layer for complex business logic.
 Separating this from views keeps views thin and logic testable.
 """
 
-from collections import defaultdict
+from django.db import IntegrityError, transaction
+from django.db.models import F
+
+from .models import Post, Comment, PostLike, CommentLike, Event
+
+
+# Karma values for different actions
+KARMA_POST_LIKE = 5
+KARMA_COMMENT_LIKE = 1
 
 
 def build_comment_tree(flat_comments):
@@ -51,3 +59,128 @@ def build_comment_tree(flat_comments):
                 parent["children"].append(comment)
     
     return root_comments
+
+
+def like_post(user, post):
+    """
+    Like a post atomically with karma tracking.
+    
+    Concurrency Protection:
+    1. UniqueConstraint on (user, post) prevents double-likes at DB level
+    2. transaction.atomic() ensures all-or-nothing operation
+    3. F() expression for counter update avoids race conditions
+    
+    Why F() expression?
+    - Without F(): read count -> increment in Python -> write back
+      Race condition: two requests read same value, both write +1, lose one like
+    - With F(): UPDATE posts SET like_count = like_count + 1
+      Database handles atomicity, no race condition
+    
+    Args:
+        user: The user performing the like
+        post: The post to like
+        
+    Returns:
+        tuple: (success: bool, already_liked: bool)
+    """
+    try:
+        with transaction.atomic():
+            # Create the like record (will fail if already exists due to UniqueConstraint)
+            PostLike.objects.create(user=user, post=post)
+            
+            # Atomically increment counter using F() expression
+            Post.objects.filter(pk=post.pk).update(like_count=F("like_count") + 1)
+            
+            # Create karma event for post author (only if not self-like)
+            if user != post.author:
+                Event.objects.create(
+                    user=post.author,  # Who receives karma
+                    actor=user,         # Who performed the action
+                    event_type=Event.EventType.POST_LIKE,
+                    karma=KARMA_POST_LIKE
+                )
+            
+            return True, False  # success, not already liked
+            
+    except IntegrityError:
+        # UniqueConstraint violation - user already liked this post
+        return False, True  # not success, already liked
+
+
+def unlike_post(user, post):
+    """
+    Unlike a post atomically.
+    
+    Args:
+        user: The user removing the like
+        post: The post to unlike
+        
+    Returns:
+        bool: True if unlike succeeded, False if wasn't liked
+    """
+    with transaction.atomic():
+        deleted_count, _ = PostLike.objects.filter(user=user, post=post).delete()
+        
+        if deleted_count > 0:
+            # Atomically decrement counter
+            Post.objects.filter(pk=post.pk).update(like_count=F("like_count") - 1)
+            return True
+        
+        return False  # Wasn't liked
+
+
+def like_comment(user, comment):
+    """
+    Like a comment atomically with karma tracking.
+    
+    Same pattern as like_post but for comments.
+    
+    Args:
+        user: The user performing the like
+        comment: The comment to like
+        
+    Returns:
+        tuple: (success: bool, already_liked: bool)
+    """
+    try:
+        with transaction.atomic():
+            # Create the like record
+            CommentLike.objects.create(user=user, comment=comment)
+            
+            # Atomically increment counter
+            Comment.objects.filter(pk=comment.pk).update(like_count=F("like_count") + 1)
+            
+            # Create karma event for comment author (only if not self-like)
+            if user != comment.author:
+                Event.objects.create(
+                    user=comment.author,
+                    actor=user,
+                    event_type=Event.EventType.COMMENT_LIKE,
+                    karma=KARMA_COMMENT_LIKE
+                )
+            
+            return True, False
+            
+    except IntegrityError:
+        return False, True
+
+
+def unlike_comment(user, comment):
+    """
+    Unlike a comment atomically.
+    
+    Args:
+        user: The user removing the like
+        comment: The comment to unlike
+        
+    Returns:
+        bool: True if unlike succeeded, False if wasn't liked
+    """
+    with transaction.atomic():
+        deleted_count, _ = CommentLike.objects.filter(user=user, comment=comment).delete()
+        
+        if deleted_count > 0:
+            Comment.objects.filter(pk=comment.pk).update(like_count=F("like_count") - 1)
+            return True
+        
+        return False

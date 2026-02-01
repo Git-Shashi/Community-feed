@@ -10,13 +10,13 @@ Design Principles:
 
 from django.db.models import Count
 from django.shortcuts import get_object_or_404
-from rest_framework import generics
+from rest_framework import generics, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from .models import Post, Comment
+from .models import Post, Comment, User
 from .serializers import PostListSerializer, PostDetailSerializer, CommentSerializer
-from .services import build_comment_tree
+from .services import build_comment_tree, like_post, unlike_post, like_comment, unlike_comment
 
 
 class PostListView(generics.ListAPIView):
@@ -93,3 +93,140 @@ class PostDetailView(APIView):
         
         return Response(serializer.data)
 
+
+class PostLikeView(APIView):
+    """
+    POST /api/posts/{id}/like/
+    DELETE /api/posts/{id}/like/
+    
+    Like or unlike a post.
+    
+    Concurrency Guarantees:
+    - UniqueConstraint prevents double-likes at DB level
+    - transaction.atomic() ensures all-or-nothing
+    - F() expression for counter avoids race conditions
+    - Event created for karma tracking
+    
+    Note: For demo purposes, we use a query param ?user_id=X
+    In production, this would use request.user from authentication
+    """
+    
+    def post(self, request, pk):
+        post = get_object_or_404(Post.objects.select_related("author"), pk=pk)
+        
+        # Demo: get user from query param (production would use request.user)
+        user_id = request.query_params.get("user_id")
+        if not user_id:
+            return Response(
+                {"error": "user_id query param required"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        user = get_object_or_404(User, pk=user_id)
+        
+        success, already_liked = like_post(user, post)
+        
+        if already_liked:
+            return Response(
+                {"error": "You have already liked this post"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        # Refresh to get updated like_count
+        post.refresh_from_db()
+        
+        return Response({
+            "message": "Post liked successfully",
+            "like_count": post.like_count
+        }, status=status.HTTP_201_CREATED)
+    
+    def delete(self, request, pk):
+        post = get_object_or_404(Post, pk=pk)
+        
+        user_id = request.query_params.get("user_id")
+        if not user_id:
+            return Response(
+                {"error": "user_id query param required"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        user = get_object_or_404(User, pk=user_id)
+        
+        success = unlike_post(user, post)
+        
+        if not success:
+            return Response(
+                {"error": "You haven't liked this post"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        post.refresh_from_db()
+        
+        return Response({
+            "message": "Post unliked successfully",
+            "like_count": post.like_count
+        })
+
+
+class CommentLikeView(APIView):
+    """
+    POST /api/comments/{id}/like/
+    DELETE /api/comments/{id}/like/
+    
+    Like or unlike a comment.
+    Same concurrency guarantees as PostLikeView.
+    """
+    
+    def post(self, request, pk):
+        comment = get_object_or_404(Comment.objects.select_related("author"), pk=pk)
+        
+        user_id = request.query_params.get("user_id")
+        if not user_id:
+            return Response(
+                {"error": "user_id query param required"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        user = get_object_or_404(User, pk=user_id)
+        
+        success, already_liked = like_comment(user, comment)
+        
+        if already_liked:
+            return Response(
+                {"error": "You have already liked this comment"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        comment.refresh_from_db()
+        
+        return Response({
+            "message": "Comment liked successfully",
+            "like_count": comment.like_count
+        }, status=status.HTTP_201_CREATED)
+    
+    def delete(self, request, pk):
+        comment = get_object_or_404(Comment, pk=pk)
+        
+        user_id = request.query_params.get("user_id")
+        if not user_id:
+            return Response(
+                {"error": "user_id query param required"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        user = get_object_or_404(User, pk=user_id)
+        
+        success = unlike_comment(user, comment)
+        
+        if not success:
+            return Response(
+                {"error": "You haven't liked this comment"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        comment.refresh_from_db()
+        
+        return Response({
+            "message": "Comment unliked successfully",
+            "like_count": comment.like_count
+        })
