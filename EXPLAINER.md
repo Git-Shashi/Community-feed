@@ -1,87 +1,134 @@
-# Community Feed - Technical Explainer
 
-This document explains the key architectural decisions, query optimizations, and lessons learned during development.
+
+````md
+# Community Feed – Technical Explainer
+
+This document explains the key technical decisions behind the Community Feed system, with a focus on performance, correctness under concurrency, and real-world scalability.
 
 ---
 
-## 1️⃣ The Tree: Nested Comments Without N+1
+## 1. The Tree: Nested Comments (Avoiding N+1 Queries)
 
-### How Comments Are Modeled
+### Database Model
 
-Comments use the **Adjacency List** pattern with a self-referential foreign key:
+Comments are modeled using the **Adjacency List** pattern with a self-referential foreign key.
 
 ```python
 class Comment(models.Model):
     post = models.ForeignKey(Post, on_delete=models.CASCADE)
     author = models.ForeignKey(User, on_delete=models.CASCADE)
-    parent = models.ForeignKey("self", null=True, blank=True, on_delete=models.CASCADE)
+    parent = models.ForeignKey(
+        "self",
+        null=True,
+        blank=True,
+        on_delete=models.CASCADE,
+        related_name="children"
+    )
     content = models.TextField()
     like_count = models.PositiveIntegerField(default=0)
-```
+````
 
-- `parent=NULL` → top-level comment
-- `parent=<id>` → reply to that comment
+* `parent = NULL` → top-level comment
+* `parent != NULL` → reply to another comment
 
-### How the Tree Is Built
+This schema supports arbitrary nesting while remaining simple and index-friendly.
 
-**The Problem:** Naive recursive fetching would cause N+1 queries:
+---
+
+### The N+1 Problem
+
+A naïve recursive approach causes one query per comment node:
+
 ```python
-# ❌ BAD: N+1 queries (DON'T DO THIS)
+# ❌ BAD: N+1 queries
 def get_children(comment):
-    children = Comment.objects.filter(parent=comment)  # Query per node!
-    return [{"comment": c, "children": get_children(c)} for c in children]
+    children = Comment.objects.filter(parent=comment)
+    return [
+        {"comment": c, "children": get_children(c)}
+        for c in children
+    ]
 ```
 
-**The Solution:** Fetch flat, build tree in memory:
+With 50 nested comments, this can trigger 50+ database queries.
+
+---
+
+### Optimized Strategy (Used)
+
+We fetch **all comments for a post in a single query** and construct the tree **in memory**.
 
 ```python
-# ✅ GOOD: 2 queries total (DO THIS)
-
-# Query 1: Get post
+# Query 1: Fetch the post
 post = Post.objects.select_related("author").get(pk=pk)
 
-# Query 2: Get ALL comments for this post (flat list)
-comments = Comment.objects.filter(post=post).select_related("author")
+# Query 2: Fetch ALL comments for the post (flat)
+comments = (
+    Comment.objects
+    .filter(post=post)
+    .select_related("author")
+    .values("id", "parent_id", "content", "like_count", "author__username")
+)
+```
 
-# Build tree in Python memory (O(n) time)
+Tree construction is done in O(n) time:
+
+```python
 def build_comment_tree(flat_comments):
     comment_map = {c["id"]: c for c in flat_comments}
     
     for comment in flat_comments:
         comment["children"] = []
-    
-    root_comments = []
+
+    roots = []
     for comment in flat_comments:
-        parent_id = comment.get("parent_id")
+        parent_id = comment["parent_id"]
         if parent_id is None:
-            root_comments.append(comment)
+            roots.append(comment)
         else:
-            parent = comment_map.get(parent_id)
-            if parent:
-                parent["children"].append(comment)
-    
-    return root_comments
+            comment_map[parent_id]["children"].append(comment)
+
+    return roots
 ```
 
-### Why This Avoids N+1
+### Result
 
-| Approach | Query Count (50 comments) | Query Count (1000 comments) |
-|----------|---------------------------|------------------------------|
-| Recursive fetch | 50+ queries | 1000+ queries |
-| **In-memory tree** | **2 queries** | **2 queries** |
-
-The algorithm:
-1. Index all comments by ID in a dictionary: O(n)
-2. Single pass to attach children to parents: O(n)
-3. Return only root-level comments
-
-**Total: O(n) time, O(n) space, constant query count.**
+* **Constant query count (2 queries)** regardless of nesting depth
+* No recursive database access
+* Fully deterministic performance
 
 ---
 
-## 2️⃣ The Math: Leaderboard Query Explained
+## 2. The Math: 24-Hour Leaderboard Aggregation
 
-### The Django ORM Query
+### Requirement
+
+The leaderboard must show the **Top 5 users by karma earned in the last 24 hours only**.
+Derived state (like `daily_karma`) must not be stored on the User model.
+
+---
+
+### Event-Based Design
+
+Each karma-granting action is stored as an immutable event.
+
+```text
+Event
+- user        (who receives karma)
+- actor       (who performed the action)
+- event_type  (POST_LIKE / COMMENT_LIKE)
+- karma
+- created_at
+```
+
+This enables:
+
+* rolling time-window queries
+* auditability
+* future extensibility
+
+---
+
+### Django ORM Query
 
 ```python
 from datetime import timedelta
@@ -92,28 +139,19 @@ cutoff = timezone.now() - timedelta(hours=24)
 
 leaderboard = (
     Event.objects
-    .filter(created_at__gte=cutoff)        # Line 1
-    .values("user")                         # Line 2
-    .annotate(karma_sum=Sum("karma"))       # Line 3
-    .order_by("-karma_sum")                 # Line 4
-    [:5]                                    # Line 5
+    .filter(created_at__gte=cutoff)
+    .values("user")
+    .annotate(karma_sum=Sum("karma"))
+    .order_by("-karma_sum")[:5]
 )
 ```
 
-### Line-by-Line Explanation
-
-| Line | Django ORM | SQL Equivalent | Purpose |
-|------|------------|----------------|---------|
-| 1 | `.filter(created_at__gte=cutoff)` | `WHERE created_at >= '2026-01-31 15:00:00'` | Only events from last 24 hours |
-| 2 | `.values("user")` | `GROUP BY user_id` | Group events by karma recipient |
-| 3 | `.annotate(karma_sum=Sum("karma"))` | `SELECT SUM(karma) as karma_sum` | Sum karma per user |
-| 4 | `.order_by("-karma_sum")` | `ORDER BY karma_sum DESC` | Highest karma first |
-| 5 | `[:5]` | `LIMIT 5` | Top 5 only |
+---
 
 ### Generated SQL
 
 ```sql
-SELECT user_id, SUM(karma) as karma_sum
+SELECT user_id, SUM(karma) AS karma_sum
 FROM events
 WHERE created_at >= NOW() - INTERVAL '24 hours'
 GROUP BY user_id
@@ -121,140 +159,105 @@ ORDER BY karma_sum DESC
 LIMIT 5;
 ```
 
-### Why Event Table Instead of User.karma?
+### Why This Works
 
-| Approach | Pros | Cons |
-|----------|------|------|
-| `User.karma` field | Fast reads | Requires recalculation for time windows, complex to maintain |
-| **Event table** | Exact 24h window, auditable, immutable log | Aggregation on read (mitigated by indexes) |
-
-The Event table enables:
-- Rolling 24-hour windows (not daily reset)
-- Historical analysis
-- Easy debugging ("why does user X have this karma?")
-
-### Indexes Used
-
-```python
-class Meta:
-    indexes = [
-        models.Index(fields=["-created_at"], name="event_created_at_idx"),
-        models.Index(fields=["created_at", "user"], name="event_time_user_idx"),
-    ]
-```
-
-The composite index `(created_at, user)` is optimal for this query pattern.
+* Time-window filtering is handled by the database
+* Aggregation is performed on indexed columns
+* No redundant state stored on User
 
 ---
 
-## 3️⃣ The AI Audit: What Went Wrong and How I Fixed It
+## 3. The AI Audit: Concurrency Bug in Like Logic
 
-### The Bug: Race Condition in Like Counter
-
-**AI-Generated Code (Buggy):**
+### AI-Generated Code (Buggy)
 
 ```python
 # ❌ BUGGY: Race condition
 def like_post(user, post):
     if PostLike.objects.filter(user=user, post=post).exists():
-        return False, True  # Already liked
-    
+        return False, True
+
     PostLike.objects.create(user=user, post=post)
-    
-    # Race condition here!
+
     post.like_count += 1
     post.save()
-    
+
     return True, False
 ```
 
-**Why It Failed:**
+---
 
-Two concurrent requests could both:
-1. Pass the `exists()` check (both see no like exists)
-2. Both create a PostLike (one would fail if UniqueConstraint exists)
-3. Both increment `like_count` with stale values
+### Why This Fails
 
-Scenario:
-- Request A reads `like_count = 10`
-- Request B reads `like_count = 10`
-- Request A writes `like_count = 11`
-- Request B writes `like_count = 11` (lost update!)
+Under concurrent requests:
 
-**The Fix: F() Expressions + transaction.atomic()**
+1. Two requests pass the `exists()` check
+2. Both attempt to create a like
+3. Both read `like_count = 10`
+4. Both write `like_count = 11` → **lost update**
+
+Even with a unique constraint, the counter update is unsafe.
+
+---
+
+### Correct, Production-Safe Implementation
 
 ```python
-# ✅ FIXED: Atomic operations
+from django.db import transaction
+from django.db.models import F
+from django.db.utils import IntegrityError
+
 def like_post(user, post):
     try:
         with transaction.atomic():
-            # Create will fail if UniqueConstraint violated
             PostLike.objects.create(user=user, post=post)
-            
-            # F() expression: UPDATE SET like_count = like_count + 1
-            # Database handles atomicity, no race condition
+
             Post.objects.filter(pk=post.pk).update(
                 like_count=F("like_count") + 1
             )
-            
-            # Event creation inside transaction
+
             Event.objects.create(
                 user=post.author,
                 actor=user,
                 event_type=Event.EventType.POST_LIKE,
-                karma=KARMA_POST_LIKE
+                karma=5,
             )
-            
+
             return True, False
-            
+
     except IntegrityError:
-        # UniqueConstraint caught the double-like
+        # UniqueConstraint caught double-like
         return False, True
 ```
 
-**Why This Works:**
+---
 
-1. `UniqueConstraint` at DB level prevents double-likes even with race conditions
-2. `F("like_count") + 1` generates `UPDATE ... SET like_count = like_count + 1` which is atomic
-3. `transaction.atomic()` ensures all-or-nothing (like + counter + event)
+### What Changed
+
+1. **UniqueConstraint** enforces correctness at the database level
+2. **F() expressions** prevent lost updates
+3. **transaction.atomic()** guarantees all-or-nothing behavior
+
+---
 
 ### Lesson Learned
 
-AI assistants often generate "happy path" code that works in sequential testing but fails under concurrency. Always ask:
-- What if two requests arrive simultaneously?
-- What if the database sees interleaved operations?
-- Where are the critical sections?
+AI tools often generate code that works on the “happy path” but fails under real concurrency.
+Every write operation must be evaluated under the question:
+
+Also AI failed and did not suggested me that that red on like button . once the user have liked it it should be red whenever the user logins from the any system and revisits the post or comment it should display the red like button. I debugged it and added is liked feature.
+
+> *What happens if two requests arrive at the same time?*
 
 ---
 
-## 📊 Summary of Optimizations
+## Summary
 
-| Feature | Naive Approach | Our Approach | Improvement |
-|---------|----------------|--------------|-------------|
-| Nested comments | N+1 recursive queries | In-memory tree build | O(n) queries → O(1) |
-| Like counts | COUNT(*) on every request | Denormalized counter + F() | Aggregation → Read |
-| Double-like prevention | Application-level check | DB UniqueConstraint | Race-safe |
-| Leaderboard | Store karma on User | Event log + aggregation | Flexible time windows |
+* Nested comments are fetched in constant queries and built in memory
+* Leaderboard uses event-based aggregation over a rolling 24-hour window
+* Like operations are fully concurrency-safe and database-enforced
 
----
+This design prioritizes correctness, performance, and long-term maintainability.
 
-## 🏗️ Architecture Decisions
+```
 
-1. **Thin Views, Fat Services**: Complex business logic lives in `services.py`, views just orchestrate.
-
-2. **Denormalization with Discipline**: `like_count` on Post/Comment avoids aggregation but requires atomic updates.
-
-3. **Immutable Event Log**: Events are append-only, enabling historical analysis and time-windowed queries.
-
-4. **Optimistic UI**: Frontend updates immediately, reverts on error. Better UX than waiting for server.
-
----
-
-## 🧪 Testing Recommendations
-
-For production, add tests for:
-
-1. **Concurrency**: Use `threading` or `pytest-django` with `--parallel` to test race conditions
-2. **Comment tree edge cases**: Orphaned children, deep nesting, circular references (shouldn't happen but...)
-3. **Leaderboard boundary**: Events exactly 24h ago, timezone handling
-4. **Like/unlike cycles**: Rapid toggling shouldn't corrupt counters
