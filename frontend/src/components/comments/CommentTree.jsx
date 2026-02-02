@@ -13,7 +13,7 @@ import { useAuth } from "../../context/AuthContext";
  * so we just recursively render the children array.
  */
 export function Comment({ comment, depth = 0, postId, onCommentAdded }) {
-  const [isLiked, setIsLiked] = useState(false);
+  const [isLiked, setIsLiked] = useState(comment.is_liked_by_user || false);
   const [likeCount, setLikeCount] = useState(comment.like_count);
   const [isLoading, setIsLoading] = useState(false);
   const [showReplyForm, setShowReplyForm] = useState(false);

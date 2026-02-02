@@ -109,7 +109,7 @@ def like_post(user, post):
 
 def unlike_post(user, post):
     """
-    Unlike a post atomically.
+    Unlike a post atomically and remove karma from leaderboard.
     
     Args:
         user: The user removing the like
@@ -124,6 +124,15 @@ def unlike_post(user, post):
         if deleted_count > 0:
             # Atomically decrement counter
             Post.objects.filter(pk=post.pk).update(like_count=F("like_count") - 1)
+            
+            # Delete the karma event (only if it wasn't a self-like)
+            if user != post.author:
+                Event.objects.filter(
+                    user=post.author,
+                    actor=user,
+                    event_type=Event.EventType.POST_LIKE
+                ).delete()
+            
             return True
         
         return False  # Wasn't liked
@@ -167,7 +176,7 @@ def like_comment(user, comment):
 
 def unlike_comment(user, comment):
     """
-    Unlike a comment atomically.
+    Unlike a comment atomically and remove karma from leaderboard.
     
     Args:
         user: The user removing the like
@@ -181,6 +190,15 @@ def unlike_comment(user, comment):
         
         if deleted_count > 0:
             Comment.objects.filter(pk=comment.pk).update(like_count=F("like_count") - 1)
+            
+            # Delete the karma event (only if it wasn't a self-like)
+            if user != comment.author:
+                Event.objects.filter(
+                    user=comment.author,
+                    actor=user,
+                    event_type=Event.EventType.COMMENT_LIKE
+                ).delete()
+            
             return True
         
         return False

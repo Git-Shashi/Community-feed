@@ -88,9 +88,13 @@ class PostListSerializer(serializers.ModelSerializer):
     
     Uses denormalized field:
     - like_count (stored on Post model)
+    
+    Uses context for:
+    - is_liked_by_user (requires 'liked_post_ids' in context)
     """
     author = UserSerializer(read_only=True)
     comment_count = serializers.IntegerField(read_only=True)
+    is_liked_by_user = serializers.SerializerMethodField()
     
     class Meta:
         model = Post
@@ -102,7 +106,13 @@ class PostListSerializer(serializers.ModelSerializer):
             "like_count",
             "comment_count",
             "created_at",
+            "is_liked_by_user",
         ]
+    
+    def get_is_liked_by_user(self, obj):
+        """Check if the current user has liked this post."""
+        liked_post_ids = self.context.get("liked_post_ids", set())
+        return obj.id in liked_post_ids
 
 
 class PostCreateSerializer(serializers.ModelSerializer):
@@ -119,9 +129,13 @@ class CommentSerializer(serializers.ModelSerializer):
     
     Used to serialize comments before tree construction.
     The 'children' field is added dynamically by build_comment_tree().
+    
+    Uses context for:
+    - is_liked_by_user (requires 'liked_comment_ids' in context)
     """
     author = UserSerializer(read_only=True)
     parent_id = serializers.IntegerField(source="parent.id", allow_null=True, read_only=True)
+    is_liked_by_user = serializers.SerializerMethodField()
     
     class Meta:
         model = Comment
@@ -132,7 +146,13 @@ class CommentSerializer(serializers.ModelSerializer):
             "parent_id",
             "like_count",
             "created_at",
+            "is_liked_by_user",
         ]
+    
+    def get_is_liked_by_user(self, obj):
+        """Check if the current user has liked this comment."""
+        liked_comment_ids = self.context.get("liked_comment_ids", set())
+        return obj.id in liked_comment_ids
 
 
 class CommentCreateSerializer(serializers.ModelSerializer):
@@ -166,6 +186,7 @@ class PostDetailSerializer(serializers.ModelSerializer):
     author = UserSerializer(read_only=True)
     comments = serializers.SerializerMethodField()
     comment_count = serializers.IntegerField(read_only=True)
+    is_liked_by_user = serializers.SerializerMethodField()
     
     class Meta:
         model = Post
@@ -178,6 +199,7 @@ class PostDetailSerializer(serializers.ModelSerializer):
             "comment_count",
             "created_at",
             "comments",
+            "is_liked_by_user",
         ]
     
     def get_comments(self, obj):
@@ -188,3 +210,8 @@ class PostDetailSerializer(serializers.ModelSerializer):
         N+1 queries. We just pass it through here.
         """
         return self.context.get("comment_tree", [])
+    
+    def get_is_liked_by_user(self, obj):
+        """Check if the current user has liked this post."""
+        liked_post_ids = self.context.get("liked_post_ids", set())
+        return obj.id in liked_post_ids

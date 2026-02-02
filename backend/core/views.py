@@ -16,7 +16,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.views import TokenObtainPairView
 
-from .models import Post, Comment, User
+from .models import Post, Comment, User, PostLike, CommentLike
 from .serializers import (
     PostListSerializer, 
     PostDetailSerializer, 
@@ -92,11 +92,12 @@ class PostListCreateView(generics.ListCreateAPIView):
     - author (via select_related - single JOIN)
     - like_count (denormalized field on Post)
     - comment_count (via annotate - single COUNT subquery)
+    - is_liked_by_user (if authenticated)
     
     Query Optimization:
     - select_related('author') avoids N+1 for author data
     - annotate(Count('comments')) adds comment count in same query
-    - Total: 1 SQL query regardless of result count
+    - Total: 2 SQL queries (posts + user's likes) regardless of result count
     """
     permission_classes = [IsAuthenticatedOrReadOnly]
     
@@ -112,6 +113,20 @@ class PostListCreateView(generics.ListCreateAPIView):
             .annotate(comment_count=Count("comments"))
             .order_by("-created_at")
         )
+    
+    def get_serializer_context(self):
+        """Add user's liked post IDs to serializer context."""
+        context = super().get_serializer_context()
+        if self.request.user.is_authenticated:
+            liked_post_ids = set(
+                PostLike.objects
+                .filter(user=self.request.user)
+                .values_list("post_id", flat=True)
+            )
+            context["liked_post_ids"] = liked_post_ids
+        else:
+            context["liked_post_ids"] = set()
+        return context
     
     def perform_create(self, serializer):
         # Use authenticated user
@@ -143,7 +158,8 @@ class PostDetailView(APIView):
     1. Fetch post with author in 1 query (select_related)
     2. Fetch ALL comments for the post in 1 query (select_related for author)
     3. Build tree structure in Python memory using build_comment_tree()
-    4. Total: 2 SQL queries regardless of comment count
+    4. Fetch user's liked post/comment IDs (2 queries if authenticated)
+    5. Total: 2-4 SQL queries regardless of comment count
     
     Why APIView instead of RetrieveAPIView?
     - We need custom logic to build comment tree
@@ -169,8 +185,28 @@ class PostDetailView(APIView):
             .order_by("created_at")
         )
         
-        # Serialize flat comments
-        flat_comments = CommentSerializer(comments, many=True).data
+        # Get user's liked IDs if authenticated
+        liked_post_ids = set()
+        liked_comment_ids = set()
+        if request.user.is_authenticated:
+            # Query 3: Get user's liked post IDs
+            if PostLike.objects.filter(user=request.user, post=post).exists():
+                liked_post_ids.add(post.id)
+            
+            # Query 4: Get user's liked comment IDs for this post
+            comment_ids = [c.id for c in comments]
+            liked_comment_ids = set(
+                CommentLike.objects
+                .filter(user=request.user, comment_id__in=comment_ids)
+                .values_list("comment_id", flat=True)
+            )
+        
+        # Serialize flat comments with liked context
+        flat_comments = CommentSerializer(
+            comments, 
+            many=True,
+            context={"liked_comment_ids": liked_comment_ids}
+        ).data
         
         # Build tree in memory (O(n) time, O(n) space)
         comment_tree = build_comment_tree(flat_comments)
@@ -178,7 +214,10 @@ class PostDetailView(APIView):
         # Serialize post with tree in context
         serializer = PostDetailSerializer(
             post,
-            context={"comment_tree": comment_tree}
+            context={
+                "comment_tree": comment_tree,
+                "liked_post_ids": liked_post_ids,
+            }
         )
         
         return Response(serializer.data)

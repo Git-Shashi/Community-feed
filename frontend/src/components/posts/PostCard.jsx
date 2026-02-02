@@ -8,7 +8,7 @@ import { likePost, unlikePost } from "../../services/api";
 import { useAuth } from "../../context/AuthContext";
 
 export function PostCard({ post, onLikeChange }) {
-  const [isLiked, setIsLiked] = useState(false);
+  const [isLiked, setIsLiked] = useState(post.is_liked_by_user || false);
   const [likeCount, setLikeCount] = useState(post.like_count);
   const [isLoading, setIsLoading] = useState(false);
   
